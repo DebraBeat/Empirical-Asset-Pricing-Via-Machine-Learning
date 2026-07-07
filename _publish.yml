@@ -1,0 +1,4 @@
+- source: writeup.qmd
+  quarto-pub:
+    - id: 32fc6804-8dfa-4494-8548-2117e4b6ca5c
+      url: https://debrabeat.quarto.pub/empirical-asset-pricing-via-machine-learning-a-partial-replication

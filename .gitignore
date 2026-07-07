@@ -1,0 +1,33 @@
+# Environments
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Large / regenerable artifacts
+*.pt
+*.parquet
+*.pkl
+
+# Quarto
+/.quarto/
+*_files/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Keep: results/ CSVs and PNGs (small, needed for writeup to render)
+!results/*.csv
+!results/*.png
+results/NN*
+
+*.pdf
+!writeup.pdf
+
+datasets/

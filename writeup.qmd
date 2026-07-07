@@ -1,0 +1,337 @@
+---
+title: "Empirical Asset Pricing via Machine Learning: A Partial Replication"
+author: Debra Ritter
+date: July 7th, 2026
+format:
+  pdf:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    fig-pos: "H"
+    fig-width: 7
+    fig-height: 4
+    geometry:
+      - margin=1in
+    fontsize: 11pt
+    colorlinks: true
+execute:
+  echo: false
+  warning: false
+  message: false
+jupyter: python3
+bibliography: references.bib
+---
+
+```{python}
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mtick
+import matplotlib
+matplotlib.rcParams['figure.dpi'] = 150
+matplotlib.rcParams['axes.spines.top']   = False
+matplotlib.rcParams['axes.spines.right'] = False
+
+# ── Load pre-computed results ─────────────────────────────────────
+summary          = pd.read_csv('results/summary.csv')
+portfolio_df     = pd.read_csv('results/portfolio.csv')
+portfolio_summ   = pd.read_csv('results/portfolio_summary.csv')
+ols_results      = pd.read_csv('results/ols_results.csv')
+ridge_results    = pd.read_csv('results/ridge_results.csv')
+nn2_results      = pd.read_csv('results/nn2_results.csv')
+nn3_results      = pd.read_csv('results/nn3_results.csv')
+nn4_results      = pd.read_csv('results/nn4_results.csv')
+```
+
+# Abstract
+
+
+This paper partially replicates @gu2020empirical, who find that machine learning models (particularly flexible models) outperform rigid linear benchmarks in predicting the cross-section of stock returns. Using daily OHLCV data for NYSE, AMEX, and NASDAQ stocks from 1998 to 2021, we engineer 13 price-based characteristics spanning momentum, liquidity, and market risk exposure, and evaluate five models under walk-forward validation. Contrary to the original paper, we find that OLS outperforms neural networks of depth 2–4 across all but one specification, with a weighted out-of-sample $R^2$ of 0.86% versus −0.75% to 0.05% for neural network models. An OLS-based long-short portfolio generates a gross annualized Sharpe ratio of 0.916, declining to 0.493 after transaction costs. In order of importance, we attribute the divergence from @gu2020empirical's findings to the following:
+1. The absence of macroeconomic predictors
+2. The relatively short amount of training data avaliable (Gu et al starting at 1957 vs our replication starting at 1998)
+3. The absence of ensemble averaging
+4. Rank normalization suppressing nonlinear signal
+
+------------------------------------------------------------------------
+
+# Introduction
+
+The cross-section of expected stock returns i.e. some stocks earn higher average returns than others, is one of the central questions in empirical finance. For decades, the dominant framework was linear factor models, beginning with the capital asset pricing model and extended by @fama1992cross to include size and value factors. A large literature has since proposed hundreds of additional return predictors [@harvey2016and], raising questions about which characteristics genuinely predict returns and whether the relationships between characteristics and returns are fundamentally linear.
+
+@gu2020empirical address both questions systematically. Using the full universe of US equities from 1957 to 2016 and 94 firm characteristics drawn from the academic literature, they compare a suite of machine learning methods from penalized linear regression to gradient-boosted trees and deep neural networks under a rigorous walk-forward evaluation framework. Their central finding is that nonlinear models, particularly neural networks, outperform linear benchmarks by economically meaningful margins out of sample.
+
+This paper partially replicates their methodology under real data constraints. We use a publicly available OHLCV dataset in place of CRSP and Compustat, engineer 13 price-based characteristics in place of their 94, and compare OLS, Ridge, and three feedforward neural network architectures of increasing depth. Our central finding is the opposite of Gu et al.: OLS outperforms all neural network specifications we evaluate. We provide four explanations grounded in the specific departures from the original paper's setup, and argue that our result is consistent with prior evidence that linear models are competitive when features are heavily preprocessed.
+
+The paper proceeds as follows. Section 2 describes the data and the preprocessing decisions made to arrive at a clean, analysis-ready panel. Section 3 describes the 13 characteristics we engineer. Section 4 details the walk-forward validation methodology and model specifications. Section 5 presents out-of-sample $R^2$ results. Section 6 presents the long-short portfolio analysis including transaction cost modeling. Section 7 discusses limitations. Section 8 concludes.
+
+------------------------------------------------------------------------
+
+# Data
+
+## Source and Coverage
+
+Daily OHLCV (open, high, low, close, adjusted close, volume) data for NYSE, AMEX, and NASDAQ-listed stocks was obtained from a publicly available Kaggle dataset spanning January 1998 to June 2021. We use adjusted closing prices throughout to correct for stock splits. Dividends are not reflected in the adjusted price series; this understates total returns relative to the CRSP total return series used in @gu2020empirical, particularly for high-yield sectors, and is noted as a limitation in Section 7.
+
+## Cleaning Decisions
+
+The raw data required several cleaning steps before feature engineering. First, we removed ticker CNTX, which exhibited 918 consecutive zero-price rows (approximately 3.5 years of data) consistent with a vendor placeholder for missing coverage rather than a real equity price. Second, we removed tickers DRYS, TOPS, LJPC, and TVIX, each of which had corrupted volume data producing physically impossible dollar volumes exceeding \$1 trillion on a substantial fraction of their trading days; the remaining 15 tickers with isolated corrupted rows had those specific rows nulled. Third, zero-volume days were treated as untradeable. The associated adjusted close prices were nulled and returns recomputed accordingly, since prices on non-trading days reflect stale carry-forwards rather than market-clearing transactions. A separate binary flag (`is_zero_volume`) was preserved for use in the `zerotrade` illiquidity feature. Fourth, stocks priced below \$5 were excluded from the investable universe, following standard convention in the empirical asset pricing literature to remove penny stocks whose extreme return volatility is not representative of institutional equity strategies [@fama1992cross].
+
+Market returns were constructed using SPY daily returns as the benchmark, rather than a value-weighted return computed from our universe, after discovering that corrupted volume data in several tickers caused weight concentration that rendered the internally constructed market return series unreliable on a substantial fraction of trading dates.
+
+## Final Universe
+
+```{python}
+#| label: tbl-universe
+#| tbl-cap: "Final dataset summary after preprocessing"
+
+universe_stats = pd.DataFrame({
+    'Metric': [
+        'Start date', 'End date', 'Unique tickers',
+        'Monthly observations', 'Avg. stocks per month'
+    ],
+    'Value': [
+        'May 2000', 'June 2021', '7,741',
+        '699,595', '3,588'
+    ]
+})
+universe_stats.style.hide(axis='index')
+```
+
+The final monthly panel, after feature engineering and dropping observations with insufficient history for any characteristic, contains 699,595 stock-month observations across 7,741 unique tickers. The sample begins in May 2000 rather than January 1998 because the longest rolling window feature (`mom36m`) requires 30 months of prior history before producing a valid value.
+
+------------------------------------------------------------------------
+
+# Feature Engineering
+
+
+We construct 13 cross-sectional characteristics spanning three families: momentum, liquidity, and market risk. These are a subset of the 94 characteristics used in @gu2020empirical, restricted to those computable from price and volume data alone.
+
+```{python}
+#| label: tbl-features
+#| tbl-cap: "Summary of engineered characteristics"
+
+features_table = pd.DataFrame({
+    'Feature': [
+        'mom1m', 'mom6m', 'mom12m', 'mom36m', 'chmom',
+        'dolvol', 'ill', 'zerotrade',
+        'beta', 'betasq', 'idiovol', 'retvol', 'maxret'
+    ],
+    'Family': [
+        'Momentum', 'Momentum', 'Momentum', 'Momentum', 'Momentum',
+        'Liquidity', 'Liquidity', 'Liquidity',
+        'Market risk', 'Market risk', 'Market risk', 'Market risk', 'Market risk'
+    ],
+    'Description': [
+        '1-month cumulative return',
+        '6-month cumulative return',
+        '12-1 month cumulative return (skips most recent month)',
+        '36-month cumulative return',
+        'Change in 6-month momentum (mom6m minus lagged mom6m)',
+        'Log average daily dollar volume (trailing 20 days)',
+        'Amihud (2002) illiquidity: mean |ret| / dollar volume × 10⁶',
+        'Fraction of zero-volume days (trailing 20 days)',
+        'Rolling market beta (60-day window vs SPY)',
+        'Beta squared (nonlinear market exposure)',
+        'Idiosyncratic volatility from variance decomposition',
+        'Standard deviation of daily returns (trailing 20 days)',
+        'Maximum single-day return (trailing 20 days)'
+    ]
+})
+features_table.style.hide(axis='index')
+```
+
+All momentum features are computed from daily log returns compounded over rolling windows, using approximately 20 trading days per month. Multi-period returns are computed as $r_{t-k,t} = \exp\left(\sum_{i=t-k}^{t} \log(1+r_i)\right) - 1$, which correctly compounds daily returns without the numerical instability of summing simple returns directly. Daily returns are winsorized at the 0.1th and 99.9th percentiles before feature computation to prevent catastrophic compounding of data errors through momentum windows. The `mom12m` feature follows the standard Jegadeesh-Titman [@jegadeesh1993returns] convention of excluding the most recent month, as $r_{t-12, t-1}$, to separate momentum from short-term reversal. Market risk features (`beta`, `betasq`, `idiovol`) use a 60-day rolling regression window to ensure stable estimates. Features are aggregated to monthly frequency by taking the last trading day's value for trailing-window features; `maxret` uses the maximum over all trading days within the calendar month.
+
+Following @gu2020empirical, all characteristics are cross-sectionally rank-normalized each month to the interval $[-1, 1]$:
+
+$$\tilde{c}_{i,t} = \frac{2 \cdot \text{rank}(c_{i,t})}{n_t + 1} - 1$$
+
+where $\text{rank}(c_{i,t})$ is stock $i$'s rank among all $n_t$ stocks in month $t$. Rank normalization serves two purposes: it eliminates the influence of outliers (which are common in financial characteristics) and places all 13 features on a common scale, which is important for neural network training stability.
+
+------------------------------------------------------------------------
+
+# Methodology
+
+## Walk-Forward Validation
+
+We adopt the recursive expanding-window scheme of @gu2020empirical. An initial training period covers May 2000 through December 2008; the model trained on this window makes out-of-sample predictions for the entirety of 2009. The training window then expands by one year, and the model is refit on 2000–2009 data to predict 2010, and so forth through June 2021. This yields 13 test years (folds). Within each fold, the final 12 months of the training window are reserved as a validation set for early stopping; the validation window advances by one year alongside the training window, maintaining a fixed 12-month validation size throughout.
+
+This scheme ensures strict temporal ordering: no future information enters model training or validation, eliminating look-ahead bias. We do not shuffle observations or use $k$-fold cross-validation, consistent with the paper's requirement to preserve the temporal structure of the data.
+
+## Out-of-Sample $R^2$
+
+We evaluate all models using the out-of-sample $R^2$ metric of @gu2020empirical:
+
+$$R^2_{oos} = 1 - \frac{\sum_{t} \sum_{i} (r_{i,t} - \hat{r}_{i,t})^2}{\sum_{t} \sum_{i} r_{i,t}^2}$$
+
+The denominator uses the sum of squared actual returns rather than the sum of squared deviations from the mean, making the benchmark a prediction of zero rather than the historical mean return. This is a stricter benchmark than the conventional $R^2$, as the historical mean return is itself a non-trivial predictor of future returns. A negative $R^2_{oos}$ indicates the model performs worse than predicting zero return for every stock.
+
+## Model Specifications
+
+**OLS and Ridge** are estimated via scikit-learn's `LinearRegression` and `Ridge` implementations. Ridge regularization strength was searched over $\alpha \in \{0.1, 1.0, 10.0\}$; results were insensitive to this choice given the rank-normalized inputs.
+
+**Neural networks** follow the architecture of @gu2020empirical exactly: feedforward MLPs with batch normalization and ReLU activations between layers, following the geometric pyramid rule of @masters1993. We evaluate three depths: NN2 $[32, 16]$, NN3 $[32, 16, 8]$, and NN4 $[32, 16, 8, 4]$. All networks are trained with MSE loss, L1 weight penalty $\lambda = 10^{-3}$ (selected via validation $R^2_{oos}$ search over $\{10^{-5}, 10^{-4}, 10^{-3}\}$ for NN2, confirming $10^{-3}$ optimal across all folds), Adam optimizer with default parameters, batch size of 10,000, and early stopping with patience of 10 epochs monitored on validation MSE.
+
+------------------------------------------------------------------------
+
+# Results
+
+## Out-of-Sample $R^2$
+
+```{python}
+#| label: tbl-r2
+#| tbl-cap: "Weighted out-of-sample R² by model"
+
+r2_table = summary.copy()
+r2_table['weighted_r2_oos'] = (r2_table['weighted_r2_oos'] * 100).round(3)
+r2_table.columns = ['Model', 'Weighted R²_oos (%)', 'Positive Folds', 'Negative Folds']
+r2_table.style.hide(axis='index')
+```
+
+```{python}
+#| label: fig-r2-folds
+#| fig-cap: "Per-fold R²_oos across models and test years"
+#| fig-height: 5
+
+fig, ax = plt.subplots(figsize=(10, 5))
+
+fold_labels = ols_results['test_start'].str[:4].tolist()
+
+for name, df, color, marker in [
+    ('OLS',  ols_results,  'steelblue', 'o'),
+    ('Ridge',ridge_results,'darkorange','s'),
+    ('NN2',  nn2_results,  'seagreen',  '^'),
+    ('NN3',  nn3_results,  'orchid',    'D'),
+    ('NN4',  nn4_results,  'tomato',    'v'),
+]:
+    ax.plot(fold_labels, df['r2_oos'] * 100,
+            label=name, marker=marker, linewidth=1.5, markersize=5)
+
+ax.axhline(0, color='black', linestyle='--', linewidth=0.8)
+ax.set_xlabel('Test year')
+ax.set_ylabel('R²_oos (%)')
+ax.set_title('Per-fold out-of-sample R² by model')
+ax.legend(ncol=5, fontsize=9)
+ax.tick_params(axis='x', rotation=45)
+ax.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+```
+
+@tbl-r2 reports the weighted average $R^2_{oos}$ for each model, weighted by the number of test observations in each fold. OLS achieves a weighted $R^2_{oos}$ of 0.864%, consistent with the range reported in @gu2020empirical for linear models (0.3–0.5%), though somewhat higher, likely reflecting a more curated universe and shorter sample period. Ridge regression produces identical results, indicating that L2 regularization provides no additional benefit beyond OLS given the rank-normalized inputs.
+
+The neural network results are strikingly different from the paper's findings. NN2 produces a weighted $R^2_{oos}$ of −0.748%, NN3 achieves +0.052%, and NN4 produces −1.839%. Only NN3 generates positive out-of-sample predictive power, and even this is negligible relative to the OLS benchmark. @fig-r2-folds shows that the underperformance is not concentrated in specific folds — NNs are broadly weaker than OLS across the test period, with the same four folds (2011, 2014, 2015, 2018) generating negative $R^2_{oos}$ across almost every model.
+
+## Discussion
+
+Four factors explain the divergence from @gu2020empirical's central finding.
+
+First, we omitted macroeconomic predictors. Gu et al. identify variables such as the Treasury bill rate (tbl) as having high importance for neural network performance. This is intuitive: macroeconomic conditions signal whether equities are broadly over- or undervalued and shape the return environment all stocks share."
+
+Second, our feature set covers a relatively short amount of time. As the dataset used by @gu2020empirical started in 1957, the amount of data used in training in each walk-forward step quickly began to greatly exceed that of it's test set (one year of time). This most likely allowed their neural networks later training folds to have a wealth of data at it's disposal, covering multiple bear and bull periods. Everytime our models encountered a new period, they did not have multiple decades of information to fall back upon. 
+
+Third, we use a single model per fold rather than the paper's ensemble of 10 independently initialized models. NN4's fold 1 result ($R^2_{oos} = -24.8\%$, training time 9.2 seconds) illustrates the consequence: a single bad initialization on a narrow network bottlenecking at 4 neurons triggers early stopping before the model recovers, producing predictions worse than random on 28,726 test observations. Ensemble averaging would smooth this variance across initializations.
+
+Fourth, rank normalization suppresses the nonlinear signal that deeper architectures are designed to exploit. By mapping every characteristic to a uniform $[-1, 1]$ distribution each month, we destroy the distributional heterogeneity that neural networks learn to exploit through nonlinear activation functions. @harvey2016and show that linear models are competitive when features are heavily preprocessed — our results are consistent with this view.
+
+The first and second reasons for divgerence (like of macroecomonic factors and training data) are visible in @fig-r2-folds: the four negative folds (2011, 2014, 2015, 2018) are shared across virtually every model. These correspond to documented periods of macro-driven market disruption the European sovereign debt crisis, oil price collapse, Chinese equity market crash, and Federal Reserve rate hike selloff respectively. This suggests that cross-sectional return predictability breaks down systematically during macro regime shifts, regardless of model complexity, a finding consistent with @kelly2019characteristics.
+
+------------------------------------------------------------------------
+
+# Long-Short Portfolio
+
+
+## Construction
+
+We translate OLS return predictions into a long-short equity strategy. Each month, stocks are ranked by their predicted return $\hat{r}_{i,t+1}$. We go long the top decile and short the bottom decile, equal-weighting within each leg, and rebalance monthly. The portfolio return in month $t$ is:
+
+$$r^{LS}_t = \bar{r}^{long}_t - \bar{r}^{short}_t$$
+
+where $\bar{r}^{long}_t$ and $\bar{r}^{short}_t$ are equal-weighted average realized returns of the long and short legs respectively. This mirrors the evaluation approach of @gu2020empirical.
+
+Transaction costs are modeled as a flat 10 basis points per leg per trade, yielding a total round-trip cost of 40 basis points per monthly rebalance. This is a conservative institutional estimate; retail transaction costs would be substantially higher.
+
+## Performance
+
+```{python}
+#| label: tbl-portfolio
+#| tbl-cap: "Long-short portfolio performance, gross and net of transaction costs"
+
+port_display = portfolio_summ.copy()
+port_display.columns = ['Metric', 'Gross', 'Net of TC']
+port_display.style.hide(axis='index')
+```
+
+```{python}
+#| label: fig-portfolio
+#| fig-cap: "Cumulative long-short portfolio return (OLS), 2009–2021"
+#| fig-height: 4
+
+portfolio_df_plot = portfolio_df.copy()
+gross_cumret = (1 + portfolio_df_plot['ls_ret']).cumprod()
+net_cumret   = (1 + portfolio_df_plot['ls_ret_net']).cumprod()
+
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 7))
+
+ax1.plot(gross_cumret.values, label='Gross', linewidth=1.5, color='steelblue')
+ax1.plot(net_cumret.values,   label='Net of TC', linewidth=1.5,
+         color='steelblue', linestyle='--', alpha=0.7)
+ax1.axhline(1, color='black', linestyle=':', linewidth=0.8)
+ax1.set_title('Cumulative return')
+ax1.set_ylabel('Growth of \$1')
+ax1.legend()
+ax1.grid(True, alpha=0.3)
+
+colors = ['steelblue' if r > 0 else 'tomato'
+          for r in portfolio_df_plot['ls_ret']]
+ax2.bar(range(len(portfolio_df_plot)), portfolio_df_plot['ls_ret'] * 100,
+        color=colors, alpha=0.7, width=0.8)
+ax2.axhline(0, color='black', linewidth=0.8)
+ax2.set_title('Monthly returns')
+ax2.set_ylabel('Return (%)')
+ax2.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.show()
+```
+
+@tbl-portfolio summarizes portfolio performance. The gross annualized Sharpe ratio of 0.916 indicates meaningful return predictability in the OLS model — a Sharpe above 0.5 is generally considered acceptable for a market-neutral strategy, and 0.916 gross is strong for a model using only price-based characteristics without fundamental data. The gross annualized return of 10.38% with 11.34% volatility reflects a strategy that is broadly market-neutral by construction.
+
+Transaction costs reduce the Sharpe ratio to 0.493, with annualized return declining to 5.58%. The 40bps monthly cost consumes approximately 46% of gross alpha — a finding that underscores the importance of transaction cost modeling in evaluating cross-sectional return strategies. This cost reduction is commonly omitted in student replications and is a core practical consideration emphasized by @gu2020empirical.
+
+The win rate of 56.4% gross declining to 47.0% net is noteworthy: net of costs, the strategy loses money in the majority of months, yet still generates positive annualized returns because profitable months are larger on average than losing months. This positive-skew characteristic is typical of momentum strategies [@jegadeesh1993returns].
+
+------------------------------------------------------------------------
+
+# Limitations
+
+**Data source.** We use a publicly available Kaggle OHLCV dataset rather than CRSP and Compustat. The adjusted close prices reflect split adjustments but not dividend reinvestment, understating total returns relative to @gu2020empirical. The dataset also required removal of several tickers with severe volume data corruption, and the absence of shares outstanding prevents computation of true market capitalization or share turnover, necessitating approximations for the `zerotrade` feature and omission of the `mvel1` size characteristic.
+
+**Feature coverage.** We engineer 13 price-based characteristics versus the 94 characteristics in @gu2020empirical. All 13 belong to the momentum, liquidity, and market risk families; fundamental accounting characteristics (book-to-market, return on equity, asset growth, and others) are entirely absent. These fundamentals are precisely the characteristics that generate the strongest nonlinear interactions in the original paper, and their omission is the most important structural departure from the original methodology.
+
+**Equal-weighting.** The long-short portfolio equal-weights all stocks within each decile, giving the same allocation to illiquid small-cap names as to large-cap stocks. Equal-weighting inflates the contribution of small caps, which have higher return volatility and wider bid-ask spreads than the portfolio's transaction cost model assumes. A liquidity-weighted or value-weighted construction would produce lower but more realistic performance metrics.
+
+**Transaction cost model.** We apply a flat 40 basis points round-trip cost uniformly across all rebalances, ignoring variation in actual turnover, stock-level bid-ask spreads, and the higher borrow costs associated with the short leg. Real net performance is likely lower than our estimate of 0.493 Sharpe.
+
+**Neural network ensemble.** Due to compute constraints, we report single-model NN results for NN3 and NN4, and a 3-model ensemble for NN2 (versus the paper's 10-model ensemble). Single-model results exhibit higher variance across folds, and NN4's catastrophic fold 1 result ($R^2_{oos} = -24.8\%$) is likely attributable to a poor random initialization that ensemble averaging would mitigate.
+
+**Test period selection.** The out-of-sample period (2009–2021) coincides with one of the longest US equity bull markets on record. Momentum strategies are known to perform well in trending markets; our Sharpe ratio estimates may overstate expected performance across a broader range of market regimes including the dot-com bust and the 2007–2009 financial crisis.
+
+------------------------------------------------------------------------
+
+# Conclusion
+
+
+This paper partially replicates @gu2020empirical using publicly available price data and a restricted set of 13 characteristics. Contrary to the original findings, we find that OLS outperforms neural networks of depth 2–4 across almost all specifications under walk-forward validation. An OLS-based long-short portfolio generates a gross annualized Sharpe ratio of 0.916, declining to 0.493 after conservative transaction cost estimates.
+
+we attribute the divergence from @gu2020empirical's findings to four factors: the absence of macroeconomic predictors, the relatively short amount of training data avaliable (Gu et al starting at 1957 vs our replication starting at 1998), the absence of ensemble averaging, rank normalization suppressing nonlinear signal
+
+
+Future work could extend this analysis in several directions. Access to CRSP and Compustat would enable replication of the full 94-characteristic feature set and provide the fundamental interactions necessary to test whether neural networks recover their advantage. Including macro indicators could address the systematic failure of all models during macro-driven market disruptions. Ensemble averaging with proper hyperparameter tuning across the full architecture set would provide a more faithful implementation of the paper's neural network specifications.
+
+------------------------------------------------------------------------
+
+# References
+
+::: {#refs}
+:::
