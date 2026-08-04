@@ -28,12 +28,11 @@ Built with price-based characteristics engineered from daily OHLCV data for NYSE
 
 ## Why the Results Differ from the Paper
 
-Four factors explain the divergence from Gu et al.'s finding that neural networks dominate, in order of importance:
+Three factors explain the divergence from Gu et al.'s finding that neural networks dominate, in order of importance:
 
 1. **No macroeconomic predictors** — variables such as the Treasury bill rate, identified by Gu et al. as highly important for neural network performance, are absent from this replication.
 2. **Shorter training sample** — Gu et al. begin in 1957; this replication begins in 1998, giving each walk-forward fold far less historical data spanning fewer market regimes.
 3. **No ensemble averaging** — the paper averages 10 independently initialized models per fold; this replication uses a single model, increasing fold-level variance.
-4. **Rank normalization** compresses the nonlinear signal that deeper architectures exploit.
 
 ## Repository Structure
 
@@ -61,22 +60,6 @@ Daily OHLCV data was sourced from a public Kaggle dataset covering 1998–2021. 
 - No fundamental accounting characteristics
 - No shares outstanding — precludes true market cap and turnover measures
 - Test period (2009–2021) coincides with a historically strong bull market
-
-## Reproducing
-
-\`\`\`bash
-# Install dependencies (uv)
-uv sync
-
-# Run the pipeline
-# 1. preprocessing.ipynb  → produces monthly feature panel
-# 2. esa_ml.ipynb         → trains models, produces results/
-
-# Render the paper
-quarto render writeup.qmd --to pdf
-\`\`\`
-
-Neural network training was performed on a Google Colab T4 GPU. The preprocessing and linear models run comfortably on a laptop.
 
 ## Reference
 
